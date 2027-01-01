@@ -1,0 +1,67 @@
+name: sqlhomework
+x-service: &service
+  build: ../backend
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  extra_hosts: ["host.docker.internal:host-gateway"]
+x-app: &app
+  <<: *service
+  env_file: ../backend/.env
+  environment:
+    ENVIRONMENT: production
+    TZ: Asia/Shanghai
+    DEMO_MODE: "false"
+    EXECUTOR_BASE_URL: http://executor:8765
+    DATABASE_URL: ${SQLHW_DATABASE_URL:?Set a container-accessible MySQL URL}
+    CORS_ORIGINS: https://${APP_DOMAIN:?Set APP_DOMAIN}
+    UPLOADS_DIR: /app/uploads
+    EXPORT_DIR: /app/exports
+  volumes:
+    - uploads:/app/uploads
+    - exports:/app/exports
+services:
+  executor:
+    <<: *service
+    env_file: ../backend/executor/.env
+    environment:
+      ENVIRONMENT: production
+      TZ: Asia/Shanghai
+      MYSQL_SCOPED_ACCOUNTS: "true"
+      MYSQL_HOST: ${SQLHW_EXECUTOR_DB_HOST:-host.docker.internal}
+    command: ["python","executor/real_backend.py","--host","0.0.0.0","--port","8765"]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://localhost:8765/health',timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+  api:
+    <<: *app
+    command: ["python","-m","uvicorn","app.main:app","--host","0.0.0.0","--port","8000"]
+    depends_on:
+      executor: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/ready',timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+  worker:
+    <<: *app
+    command: ["python","-m","app.worker"]
+    depends_on:
+      api: {condition: service_healthy}
+  web:
+    build: ../frontend
+    restart: unless-stopped
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN}
+    ports: ["80:80","443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls:/data
+    depends_on:
+      api: {condition: service_healthy}
+volumes:
+  tls:
+  uploads:
+  exports:

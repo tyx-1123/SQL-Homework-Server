@@ -1,0 +1,157 @@
+name: sqlhw-stack
+
+x-mysql: &mysql
+  image: ${BASE_REGISTRY:-}mysql:8.4
+  restart: unless-stopped
+  command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci", "--partial-revokes=OFF"]
+  healthcheck:
+    test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql --protocol=tcp -h127.0.0.1 -u\"$$MYSQL_USER\" \"$$MYSQL_DATABASE\" -e 'SELECT 1' >/dev/null"]
+    interval: 5s
+    timeout: 5s
+    retries: 24
+    start_period: 30s
+
+x-python: &python
+  build:
+    context: ./backend
+    args:
+      BASE_REGISTRY: ${BASE_REGISTRY:-}
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+
+x-app: &app
+  <<: *python
+  networks: [default, business, execution]
+  environment:
+    ENVIRONMENT: production
+    WORKER_HEARTBEAT_FILE: /tmp/sqlhw-heartbeat
+    DEMO_MODE: "false"
+    TZ: Asia/Shanghai
+    DATABASE_URL: mysql+pymysql://sqlhw_app:${APP_DB_PASSWORD:?Run sh deploy/init.sh}@db:3306/sql_homework?charset=utf8mb4
+    CORS_ORIGINS: https://${APP_DOMAIN:?Set APP_DOMAIN}
+    ADMIN_ACCOUNT: ${ADMIN_ACCOUNT:-teacher}
+    ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
+    JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+    EXECUTOR_BASE_URL: http://executor:8765
+    EXECUTOR_TOKEN: ${EXECUTOR_TOKEN:?Set EXECUTOR_TOKEN}
+    STUDENT_CONTEXT_SECRET: ${STUDENT_CONTEXT_SECRET:?Set STUDENT_CONTEXT_SECRET}
+    LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+    LLM_API_KEY: ${LLM_API_KEY:?Set LLM_API_KEY}
+    LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+    LLM_VISION_MODEL: ${LLM_VISION_MODEL:-gpt-4o}
+    MODEL_DAILY_CALLS: ${MODEL_DAILY_CALLS:-1000}
+    MODEL_DAILY_BUDGET: ${MODEL_DAILY_BUDGET:-0}
+    INPUT_PRICE_PER_MILLION: ${INPUT_PRICE_PER_MILLION:-0}
+    OUTPUT_PRICE_PER_MILLION: ${OUTPUT_PRICE_PER_MILLION:-0}
+    GRADING_CONCURRENCY: ${GRADING_CONCURRENCY:-3}
+    PROJECT_CONCURRENCY: ${PROJECT_CONCURRENCY:-1}
+    UPLOADS_DIR: /app/uploads
+    EXPORT_DIR: /app/exports
+  volumes:
+    - uploads:/app/uploads
+    - exports:/app/exports
+
+services:
+  db:
+    <<: *mysql
+    networks: [business]
+    environment:
+      MYSQL_ROOT_HOST: localhost
+      MYSQL_ROOT_PASSWORD: ${APP_ROOT_PASSWORD:?Run sh deploy/init.sh}
+      MYSQL_DATABASE: sql_homework
+      MYSQL_USER: sqlhw_app
+      MYSQL_PASSWORD: ${APP_DB_PASSWORD:?Run sh deploy/init.sh}
+      TZ: Asia/Shanghai
+    volumes:
+      - business-data:/var/lib/mysql
+
+  sandbox-db:
+    <<: *mysql
+    networks: [student]
+    environment:
+      MYSQL_ROOT_HOST: localhost
+      MYSQL_ROOT_PASSWORD: ${SANDBOX_ROOT_PASSWORD:?Run sh deploy/init.sh}
+      MYSQL_DATABASE: sqlhw_students
+      MYSQL_USER: sqlhw_exec
+      MYSQL_PASSWORD: ${SANDBOX_DB_PASSWORD:?Run sh deploy/init.sh}
+      TZ: Asia/Shanghai
+    volumes:
+      - student-data:/var/lib/mysql
+      - ./deploy/sandbox.sql:/docker-entrypoint-initdb.d/10-permissions.sql:ro
+
+  executor:
+    <<: *python
+    networks: [execution, student]
+    depends_on:
+      sandbox-db: {condition: service_healthy}
+    environment:
+      ENVIRONMENT: production
+      TZ: Asia/Shanghai
+      MYSQL_SCOPED_ACCOUNTS: "true"
+      MYSQL_HOST: sandbox-db
+      MYSQL_DATABASE: sqlhw_students
+      MYSQL_USER: sqlhw_exec
+      MYSQL_PASSWORD: ${SANDBOX_DB_PASSWORD:?Run sh deploy/init.sh}
+      TEST_BACKEND_TOKEN: ${EXECUTOR_TOKEN:?Set EXECUTOR_TOKEN}
+      STUDENT_CONTEXT_SECRET: ${STUDENT_CONTEXT_SECRET:?Set STUDENT_CONTEXT_SECRET}
+      EXECUTOR_CONCURRENCY: ${EXECUTOR_CONCURRENCY:-6}
+      STUDENT_DB_LIMIT_MB: ${STUDENT_DB_LIMIT_MB:-256}
+    command: ["python", "executor/real_backend.py", "--host", "0.0.0.0", "--port", "8765"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8765/health',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    <<: *app
+    depends_on:
+      db: {condition: service_healthy}
+      executor: {condition: service_healthy}
+    command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/v1/ready',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  worker:
+    <<: *app
+    depends_on:
+      api: {condition: service_healthy}
+    command: ["python", "-m", "app.worker"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time,sys; sys.exit(time.time()-os.stat(os.environ['WORKER_HEARTBEAT_FILE']).st_mtime > 45)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        BASE_REGISTRY: ${BASE_REGISTRY:-}
+    restart: unless-stopped
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls:/data
+    depends_on:
+      api: {condition: service_healthy}
+
+networks:
+  business: {internal: true}
+  student: {internal: true}
+  execution: {internal: true}
+
+volumes:
+  business-data:
+  student-data:
+  uploads:
+  exports:
+  tls:

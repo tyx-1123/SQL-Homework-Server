@@ -1,0 +1,9 @@
+*
+!requirements.txt
+!app/
+!app/**/*.py
+!executor/
+!executor/real_backend.py
+**/.env*
+**/__pycache__
+**/*.log

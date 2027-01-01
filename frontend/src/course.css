@@ -1,0 +1,14 @@
+.course-page { max-width: 1160px; margin: auto; overflow-wrap: anywhere; }
+.course-page .page-head { flex-wrap: wrap; align-items: center; }
+.course-page .compose { margin-bottom: 18px; border-top: 3px solid var(--primary); }
+.course-page .filters { margin: 0 0 14px; }
+.course-page .filters .select { width: min(230px, 100%); }
+.course-page .filters .input { flex: 1 1 220px; max-width: 440px; }
+.course-page .field { min-width: 0; }
+.course-page .empty a { color: var(--primary); }
+.course-page input[type=checkbox] { accent-color: var(--primary); }
+@media (max-width: 760px) {
+  .course-page .card-pad { padding: 14px; }
+  .course-page .filters .select { width: 100%; }
+  .course-page .empty { padding: 26px 16px; }
+}

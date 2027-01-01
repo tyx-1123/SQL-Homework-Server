@@ -1,0 +1,8 @@
+# Optional overlay for a release containing frontend/dist (Compose 2.17+).
+services:
+  web:
+    build:
+      context: ../frontend/dist
+      dockerfile_inline: |
+        FROM caddy:2-alpine
+        COPY . /srv/
